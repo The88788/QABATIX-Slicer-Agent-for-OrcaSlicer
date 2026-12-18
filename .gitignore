@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+*.egg-info/
+
+# Настройки и секреты сервера — не публиковать
+.env
+config.toml
+compose.override.yaml
+*.key
+
+# Рабочие файлы
+profiles/
+work/
+test/
+*.gcode
+*.gcode.3mf
+
+# Внутренние файлы разработки
+CLAUDE.md
+.claude/
+docs/plan.md

@@ -1,0 +1,15 @@
+# HTTPS для агента нарезки. Сертификат Let's Encrypt Caddy получает и продлевает сам.
+{$SLICER_DOMAIN} {
+	request_body {
+		max_size {$SLICER_MAX_BODY}
+	}
+	reverse_proxy qabatix-slicer:8080 {
+		transport http {
+			response_header_timeout 2m
+		}
+	}
+	header {
+		-Server
+		Strict-Transport-Security "max-age=31536000"
+	}
+}

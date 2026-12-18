@@ -1,0 +1,19 @@
+# Настройки QABATIX Slicer Agent. Скопируйте в config.toml рядом с compose.yaml:
+#   cp config.example.toml config.toml && chmod 600 config.toml && sudo chown 10001 config.toml
+
+# Хэш ключа агента. Ключ выпускается командой:
+#   docker compose run --rm qabatix-slicer --new-key
+# Сам ключ (qsl_…) вставляется в CRM, сюда — только строка api_key_sha256 из вывода.
+api_key_sha256 = "замените_на_вывод_--new-key"
+
+# Необязательные параметры (значения по умолчанию):
+# listen_host = "0.0.0.0"
+# listen_port = 8080
+# slice_timeout_seconds = 900    # 15 мин на одну нарезку
+# max_input_mb = 200             # больше этого файл не принимается (и не больше SLICER_MAX_BODY у Caddy)
+# max_queue = 20                 # заданий в очереди
+# result_ttl_hours = 24          # сколько хранить результат, если CRM его не забрала
+# slicer_command = ["xvfb-run", "-a", "/opt/orcaslicer/AppRun"]
+# system_profiles_dir = "/opt/orcaslicer-profiles"   # JSON-профили OrcaSlicer той же версии (из исходников)
+# extra_args = []                # доп. флаги OrcaSlicer, например ["--arrange", "1"]
+# slicer_version = ""            # если версия не определяется по --help

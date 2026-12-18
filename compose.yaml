@@ -1,0 +1,65 @@
+# QABATIX Slicer Agent for OrcaSlicer: агент нарезки + Caddy (HTTPS по поддомену).
+# Отдельный проект compose: к контейнерам других проектов на этом сервере не подключается.
+services:
+  qabatix-slicer:
+    build:
+      context: .
+      args:
+        ORCA_URL: ${ORCA_URL:?Укажите ORCA_URL в файле .env}
+        ORCA_SHA256: ${ORCA_SHA256:-}
+    image: qabatix-slicer-agent:0.3.4
+    container_name: qabatix-slicer
+    restart: unless-stopped
+    init: true                      # убирает зависшие процессы xvfb/слайсера
+    stop_grace_period: 30s
+    user: "10001:10001"             # не root
+    read_only: true                 # запись только в рабочий том и временные каталоги
+    tmpfs:
+      - /tmp:size=1g,mode=1777
+      - /var/lib/qabatix-slicer/home:size=64m,uid=10001,gid=10001,mode=0700
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    pids_limit: 512
+    expose:
+      - "8080"                      # наружу не публикуется, только для Caddy
+    volumes:
+      - ./config.toml:/etc/qabatix-slicer/config.toml:ro
+      - slicer-work:/var/lib/qabatix-slicer/work
+    # Предел памяти и ядер слайсера (.env). Ставить ниже памяти сервера, чтобы нарезка не мешала
+    # другим службам: при нехватке нарезка завершается ошибкой, а сервер не уходит в подкачку.
+    mem_limit: ${SLICER_MEM_LIMIT:-4g}
+    memswap_limit: ${SLICER_MEM_LIMIT:-4g}
+    cpus: ${SLICER_CPUS:-2}
+    networks: [slicer]
+    logging: &logging
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  caddy:
+    image: caddy:2
+    container_name: qabatix-slicer-caddy
+    restart: unless-stopped
+    depends_on: [qabatix-slicer]
+    ports:
+      - "80:80"                     # нужен Let's Encrypt для выпуска сертификата
+      - "443:443"
+    environment:
+      SLICER_DOMAIN: ${SLICER_DOMAIN:?Укажите SLICER_DOMAIN в файле .env}
+      SLICER_MAX_BODY: ${SLICER_MAX_BODY:-250MB}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    networks: [slicer]
+    logging: *logging
+
+networks:
+  slicer:
+
+volumes:
+  slicer-work:
+  caddy-data:
+  caddy-config:
