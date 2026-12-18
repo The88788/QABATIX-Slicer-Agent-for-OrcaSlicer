@@ -7,7 +7,7 @@ services:
       args:
         ORCA_URL: ${ORCA_URL:?Укажите ORCA_URL в файле .env}
         ORCA_SHA256: ${ORCA_SHA256:-}
-    image: qabatix-slicer-agent:0.3.4
+    image: qabatix-slicer-agent:0.4.0
     container_name: qabatix-slicer
     restart: unless-stopped
     init: true                      # убирает зависшие процессы xvfb/слайсера

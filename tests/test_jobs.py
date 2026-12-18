@@ -511,3 +511,73 @@ def test_progress_while_slicing(env):
     job = second
     store.run_next()
     assert seen[0] is None
+
+
+# --- 0.4.0: несколько заданий одновременно ---
+
+def test_worker_config_single_worker_unchanged(env):
+    from qabatix_slicer.jobs import worker_config
+    make, *_ = env
+    store = make()
+    assert worker_config(store.cfg, 0) == store.cfg
+
+
+def test_worker_config_own_display_and_home(env):
+    from qabatix_slicer.jobs import worker_config
+    make, *_ = env
+    store = make(workers=2)
+    first, second = worker_config(store.cfg, 0), worker_config(store.cfg, 1)
+    assert first.slicer_command[:3] == ["xvfb-run", "-n", "100"]
+    assert second.slicer_command[:3] == ["xvfb-run", "-n", "101"]
+    assert first.slicer_command[3:] == second.slicer_command[3:] == ["/opt/orcaslicer/AppRun"]
+    assert first.slicer_home != second.slicer_home
+    assert first.slicer_home.parent == second.slicer_home.parent
+
+
+def test_two_workers_slice_at_the_same_time(env):
+    import threading
+    make, clock, calls, tmp_path = env
+    both = threading.Barrier(2, timeout=10)
+    seen = {}
+
+    def slice_fn(c, req):
+        both.wait()  # оба задания должны резаться одновременно, иначе тест зависнет и упадёт по таймауту
+        job = req.out_dir.parent.name
+        req.progress(10 if job == first else 70)
+        seen[job] = (store.get(job)["stage"], store.get(job)["progress"], c.slicer_home)
+        both.wait()
+        out = req.out_dir / "result.gcode.3mf"
+        fake_3mf.build(out)
+        return SliceOutput(out, "")
+
+    store = make(slice_fn=slice_fn, workers=2)
+    first = create(store)["job_id"]
+    clock.now += 1
+    second = create(store)["job_id"]
+    stop = threading.Event()
+    threads = store.start(stop)
+    assert len(threads) == 2
+    for _ in range(200):
+        if all(store.get(j)["status"] == "done" for j in (first, second)):
+            break
+        threading.Event().wait(0.05)
+    stop.set()
+    store.wake.set()
+    for t in threads:
+        t.join(timeout=5)
+    assert store.get(first)["status"] == store.get(second)["status"] == "done"
+    assert seen[first][:2] == ("slice", 10) and seen[second][:2] == ("slice", 70)
+    assert seen[first][2] != seen[second][2]
+
+
+def test_one_worker_by_default(env):
+    import threading
+    make, *_ = env
+    store = make()
+    stop = threading.Event()
+    threads = store.start(stop)
+    stop.set()
+    store.wake.set()
+    for t in threads:
+        t.join(timeout=5)
+    assert len(threads) == 1

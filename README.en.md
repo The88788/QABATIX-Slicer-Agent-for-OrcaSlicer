@@ -33,7 +33,7 @@ Your app ──HTTPS──> agent ──> OrcaSlicer CLI
   DELETE /v1/jobs/<id>
 ```
 
-Jobs are sliced one at a time; the queue is stored on disk and survives restarts. Requests need an API key (`Authorization: Bearer qsl_…`); the server stores only its hash.
+Jobs are sliced one at a time by default, or several at once on many-core machines (`workers` in `config.toml`); the queue is stored on disk and survives restarts. Requests need an API key (`Authorization: Bearer qsl_…`); the server stores only its hash.
 
 ## Tech stack
 
@@ -85,9 +85,13 @@ The detailed docs are in Russian. A browser translator or an AI assistant handle
 
 ## Contributing
 
-Ideas, bug reports, hardware and printer test reports, code and **translations** are welcome. Open an issue or a pull request in English or Russian. To translate a document, add a copy with a language suffix, for example `docs/install.en.md`.
+Ideas, bug reports, hardware and printer test reports, code and **translations** are welcome. Ask questions and share ideas in [Discussions](https://github.com/The88788/QABATIX-Slicer-Agent-for-OrcaSlicer/discussions); report bugs in [Issues](https://github.com/The88788/QABATIX-Slicer-Agent-for-OrcaSlicer/issues). English and Russian are both fine. To translate a document, add a copy with a language suffix, for example `docs/install.en.md`.
 
 Report security issues privately: **Security → Report a vulnerability**.
+
+## Author
+
+Website and contacts: [the88788.com](https://the88788.com). The author can do custom development of the agent and can help import server hardware from China (new and used boards, CPUs and memory).
 
 ## License
 

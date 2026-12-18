@@ -26,13 +26,15 @@ class Config:
     result_ttl_hours: int = 24
     extra_args: list[str] = field(default_factory=list)
     slicer_version: str = ""
+    workers: int = 1  # сколько заданий резать одновременно
+    slicer_home: Path | None = None  # своя домашняя папка слайсера у каждого потока (не из config.toml)
 
     @property
     def max_input_bytes(self) -> int:
         return self.max_input_mb * 1024 * 1024
 
 
-_INTS = ("listen_port", "slice_timeout_seconds", "max_input_mb", "max_queue", "result_ttl_hours")
+_INTS = ("listen_port", "slice_timeout_seconds", "max_input_mb", "max_queue", "result_ttl_hours", "workers")
 _STRS = ("listen_host", "slicer_version")
 _LISTS = ("slicer_command", "extra_args")
 _PATHS = ("system_profiles_dir", "work_dir")

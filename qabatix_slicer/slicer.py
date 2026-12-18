@@ -85,6 +85,14 @@ def _kill(proc: subprocess.Popen) -> None:
         pass
 
 
+def slicer_env(cfg: Config) -> dict[str, str] | None:
+    """Окружение слайсера. Параллельные потоки получают свою домашнюю папку: OrcaSlicer пишет туда настройки."""
+    if cfg.slicer_home is None:
+        return None
+    cfg.slicer_home.mkdir(parents=True, exist_ok=True)
+    return {**os.environ, "HOME": str(cfg.slicer_home)}
+
+
 def _execute(cfg: Config, args: list[str], cwd: Path, hide: dict[str, str], what: str,
              split: bool = False) -> tuple[int, str, str]:
     """Запуск слайсера без shell с таймаутом: (код, stdout, stderr). Без split stderr идёт в stdout."""
@@ -95,6 +103,7 @@ def _execute(cfg: Config, args: list[str], cwd: Path, hide: dict[str, str], what
             stderr=subprocess.PIPE if split else subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
             cwd=str(cwd),
+            env=slicer_env(cfg),
             start_new_session=(os.name == "posix"),
         )
     except FileNotFoundError:

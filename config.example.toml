@@ -17,3 +17,4 @@ api_key_sha256 = "замените_на_вывод_--new-key"
 # system_profiles_dir = "/opt/orcaslicer-profiles"   # JSON-профили OrcaSlicer той же версии (из исходников)
 # extra_args = []                # доп. флаги OrcaSlicer, например ["--arrange", "1"]
 # slicer_version = ""            # если версия не определяется по --help
+# workers = 1                   # сколько заданий резать одновременно; больше 1 — на компьютере с 6+ ядрами

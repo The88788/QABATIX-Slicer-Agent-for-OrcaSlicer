@@ -181,3 +181,15 @@ def test_progress_pipe_reads_lines(tmp_path):
         os.close(fd)
     assert seen == [4, 51]
     assert not (tmp_path / "p").exists()
+
+
+def test_slicer_env_home(tmp_path):
+    from dataclasses import replace
+
+    from qabatix_slicer.config import Config
+    from qabatix_slicer.slicer import slicer_env
+    cfg = Config(api_key_sha256="0" * 64)
+    assert slicer_env(cfg) is None
+    env = slicer_env(replace(cfg, slicer_home=tmp_path / "w1"))
+    assert env["HOME"] == str(tmp_path / "w1")
+    assert (tmp_path / "w1").is_dir()

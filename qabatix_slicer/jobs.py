@@ -14,11 +14,12 @@ import logging
 import os
 import re
 import shutil
+import tempfile
 import threading
 import time
 import uuid
 import zipfile
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import BinaryIO, Callable
 
@@ -67,11 +68,11 @@ class JobStore:
         self.lock = threading.Lock()
         self.wake = threading.Event()
         self.records: dict[str, dict] = {}
+        self.stages: dict[str, str] = {}  # этап заданий в работе: slice, analyze, inspect
+        self.progress: dict[str, int] = {}  # процент нарезки; нет записи — слайсер его ещё не сообщал
         self.by_key: dict[str, str] = {}
         self._load()
 
-    stage = "slice"  # этап задания, которое режется сейчас (режется всегда одно)
-    progress: int | None = None  # процент нарезки этого задания; None — слайсер его ещё не сообщал
 
     # --- хранение ---
 
@@ -201,9 +202,10 @@ class JobStore:
                 out["ahead"] = sum(1 for r in self.records.values() if r["status"] == "slicing"
                                    or (r["status"] == "queued" and r["created_at"] < rec["created_at"]))
             elif rec["status"] == "slicing":
-                out["stage"] = self.stage
-                if self.stage == "slice" and self.progress is not None:
-                    out["progress"] = self.progress
+                stage = self.stages.get(job_id, "slice")
+                out["stage"] = stage
+                if stage == "slice" and job_id in self.progress:
+                    out["progress"] = self.progress[job_id]
             return out
 
     def list_ids(self) -> list[str]:
@@ -265,7 +267,8 @@ class JobStore:
 
     # --- выполнение ---
 
-    def run_next(self) -> bool:
+    def run_next(self, cfg: Config | None = None) -> bool:
+        """Взять из очереди самое старое задание и выполнить его. cfg — настройки потока (worker_config)."""
         with self.lock:
             queued = sorted((r for r in self.records.values() if r["status"] == "queued"), key=lambda r: r["created_at"])
             if not queued:
@@ -273,18 +276,29 @@ class JobStore:
             rec = queued[0]
             rec["status"] = "slicing"
             rec["started_at"] = self.clock()
-            self.stage = "inspect" if rec.get("kind") == "inspect" else "slice"
-            self.progress = None
+            self.stages[rec["job_id"]] = "inspect" if rec.get("kind") == "inspect" else "slice"
+            self.progress.pop(rec["job_id"], None)
             self._save(rec)
-        self._run(rec)
+        try:
+            self._run(rec, cfg or self.cfg)
+        finally:
+            with self.lock:
+                self.stages.pop(rec["job_id"], None)
+                self.progress.pop(rec["job_id"], None)
         return True
 
-    def _report(self, percent: int) -> None:
-        """Процент от слайсера; назад не идёт."""
+    def _set_stage(self, job_id: str, stage: str) -> None:
         with self.lock:
-            self.progress = max(self.progress or 0, percent)
+            self.stages[job_id] = stage
 
-    def _sizes(self, source: Path) -> tuple[dict[str, list], str | None]:
+    def _reporter(self, job_id: str) -> Callable[[int], None]:
+        def report(percent: int) -> None:
+            """Процент от слайсера; назад не идёт."""
+            with self.lock:
+                self.progress[job_id] = max(self.progress.get(job_id, 0), percent)
+        return report
+
+    def _sizes(self, source: Path, cfg: Config) -> tuple[dict[str, list], str | None]:
         """Размеры моделей по названию (OrcaSlicer --inspect-mesh); ошибка не мешает заданию."""
         temp = source.parent / "sizes"
         try:
@@ -292,7 +306,7 @@ class JobStore:
                 temp.mkdir(exist_ok=True)
                 source = Path(shutil.copyfile(source, temp / source.name))
                 drop_project_settings(source)
-            found = self.inspect_fn(self.cfg, source)
+            found = self.inspect_fn(cfg, source)
         except (SliceError, OSError) as e:
             return {}, str(e) if isinstance(e, SliceError) else "Размеры моделей не определены: не хватило места или нет доступа к диску."
         finally:
@@ -330,12 +344,12 @@ class JobStore:
         for o in objects:
             o["id"] = by_key.get((o["name"], o["copy"]))
 
-    def _inspect(self, rec: dict) -> dict:
+    def _inspect(self, rec: dict, cfg: Config) -> dict:
         folder = self.root / rec["job_id"]
         fmt = rec.get("format", "3mf")
         source = folder / f"input.{fmt}"
         described = describe(source, fmt)
-        sizes, warning = self._sizes(source)
+        sizes, warning = self._sizes(source, cfg)
         names = [o["name"] for o in described["objects"]]
         centers: dict[int, dict] = {}
         previews: set[int] = set()
@@ -362,12 +376,12 @@ class JobStore:
             result["warning"] = warning
         return result
 
-    def _run(self, rec: dict) -> None:
+    def _run(self, rec: dict, cfg: Config) -> None:
         job_id = rec["job_id"]
         if rec.get("kind") == "inspect":
             log.info("Задание %s: просмотр файла.", job_id)
             try:
-                update = {"status": "done", "result": self._inspect(rec)}
+                update = {"status": "done", "result": self._inspect(rec, cfg)}
                 log.info("Задание %s: готово.", job_id)
             except JobError as e:
                 update = {"status": "failed", "error": str(e)}
@@ -392,21 +406,21 @@ class JobStore:
         req = SliceRequest(input_path=source, out_dir=out_dir, machine=profiles / "machine.json",
                            process=profiles / "process.json", filaments=filaments,
                            plate=int(sel.get("plate") or params.get("plate", 0)),
-                           skip_objects=tuple(int(i) for i in sel.get("skip", [])), progress=self._report)
+                           skip_objects=tuple(int(i) for i in sel.get("skip", [])), progress=self._reporter(job_id))
         log.info("Задание %s: нарезка.", job_id)
         update: dict = {}
         try:
-            out = self.slice_fn(self.cfg, req)
+            out = self.slice_fn(cfg, req)
             if out.path != out_dir / "result.gcode.3mf":
                 os.replace(out.path, out_dir / "result.gcode.3mf")
-            self.stage = "analyze"
+            self._set_stage(job_id, "analyze")
             try:
                 result = analyze(out_dir / "result.gcode.3mf")
             except AnalysisError as e:
                 result = {"slicer": None, "seconds": None, "plates": [], "warning": str(e)}
             if any(p.get("objects") for p in result["plates"]):
                 self._input_ids(result, source, rec.get("format", "3mf"), sel.get("keep"))
-                sizes, warning = self._sizes(source)
+                sizes, warning = self._sizes(source, cfg)
                 for p in result["plates"]:
                     names = [o["name"] for o in p["objects"]]
                     for o in p["objects"]:
@@ -428,12 +442,35 @@ class JobStore:
             rec["finished_at"] = self.clock()
             self._save(rec)
 
-    def run_forever(self, stop: threading.Event) -> None:
+    def run_forever(self, stop: threading.Event, cfg: Config | None = None, cleanup: bool = True) -> None:
         last_cleanup = 0.0
         while not stop.is_set():
-            if self.clock() - last_cleanup > 600:
+            if cleanup and self.clock() - last_cleanup > 600:
                 self.cleanup()
                 last_cleanup = self.clock()
-            if not self.run_next():
+            if not self.run_next(cfg):
                 self.wake.wait(timeout=5)
                 self.wake.clear()
+
+    def start(self, stop: threading.Event) -> list[threading.Thread]:
+        """Запустить потоки нарезки (workers): каждый берёт следующее задание из общей очереди."""
+        threads = []
+        for i in range(self.cfg.workers):
+            t = threading.Thread(target=self.run_forever, args=(stop, worker_config(self.cfg, i), i == 0),
+                                 name=f"slicer-{i + 1}", daemon=True)
+            t.start()
+            threads.append(t)
+        return threads
+
+
+def worker_config(cfg: Config, index: int) -> Config:
+    """Настройки потока нарезки. Один поток — как есть. При нескольких у каждого свой виртуальный экран
+    (xvfb-run -n вместо -a: одновременный запуск с -a может выбрать один экран) и своя домашняя папка."""
+    if cfg.workers <= 1:
+        return cfg
+    command = list(cfg.slicer_command)
+    if command and Path(command[0]).name == "xvfb-run" and "-a" in command:
+        at = command.index("-a")
+        command[at:at + 1] = ["-n", str(100 + index)]
+    home = Path(os.environ.get("HOME") or tempfile.gettempdir()) / "workers" / str(index + 1)
+    return replace(cfg, slicer_command=command, slicer_home=home)

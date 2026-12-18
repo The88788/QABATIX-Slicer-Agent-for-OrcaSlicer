@@ -76,3 +76,13 @@ def test_bad_toml_is_config_error(tmp_path):
 def test_missing_file_is_config_error(tmp_path):
     with pytest.raises(ConfigError, match="не найден"):
         load_config(tmp_path / "nope.toml")
+
+
+def test_workers_default_and_value(tmp_path):
+    assert load_config(write(tmp_path, f'api_key_sha256 = "{HASH}"\n')).workers == 1
+    assert load_config(write(tmp_path, f'api_key_sha256 = "{HASH}"\nworkers = 3\n')).workers == 3
+
+
+def test_workers_must_be_positive(tmp_path):
+    with pytest.raises(ConfigError, match="workers"):
+        load_config(write(tmp_path, f'api_key_sha256 = "{HASH}"\nworkers = 0\n'))

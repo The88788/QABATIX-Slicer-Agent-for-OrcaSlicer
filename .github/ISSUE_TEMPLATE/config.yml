@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Вопрос или идея / Question or idea
+    url: https://github.com/The88788/QABATIX-Slicer-Agent-for-OrcaSlicer/discussions
+    about: Вопросы по установке, железу и идеи — в Discussions. Questions and ideas go to Discussions.
+  - name: Уязвимость / Security issue
+    url: https://github.com/The88788/QABATIX-Slicer-Agent-for-OrcaSlicer/security/advisories/new
+    about: Об уязвимостях сообщайте закрыто. Report security issues privately.

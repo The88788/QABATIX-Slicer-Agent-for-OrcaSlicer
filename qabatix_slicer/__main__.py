@@ -173,8 +173,7 @@ def serve(cfg, profiles: ProfileLibrary) -> int:
     store = JobStore(cfg, profiles)
     server = make_server(cfg, store, profiles, version)
     stop = threading.Event()
-    runner = threading.Thread(target=store.run_forever, args=(stop,), name="slicer", daemon=True)
-    runner.start()
+    store.start(stop)
 
     def on_signal(signum, frame):  # noqa: ARG001
         stop.set()
@@ -183,8 +182,8 @@ def serve(cfg, profiles: ProfileLibrary) -> int:
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
     counts = profiles.counts()
-    log.info("Агент нарезки %s слушает %s:%d; %s; принтеров в профилях: %d.",
-             __version__, cfg.listen_host, cfg.listen_port, version, counts["machines"])
+    log.info("Агент нарезки %s слушает %s:%d; %s; принтеров в профилях: %d; одновременных заданий: %d.",
+             __version__, cfg.listen_host, cfg.listen_port, version, counts["machines"], cfg.workers)
     try:
         server.serve_forever()
     finally:
