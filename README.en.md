@@ -33,7 +33,7 @@ Your app ──HTTPS──> agent ──> OrcaSlicer CLI
   DELETE /v1/jobs/<id>
 ```
 
-Jobs are sliced one at a time by default, or several at once on many-core machines (`workers` in `config.toml`); the queue is stored on disk and survives restarts. Requests need an API key (`Authorization: Bearer qsl_…`); the server stores only its hash.
+Jobs are sliced one at a time by default, or several at once on many-core machines, as many as CPU and memory allow (`workers`, `auto_workers`); file inspections run in their own lane; the queue is stored on disk and survives restarts. Requests need an API key (`Authorization: Bearer qsl_…`); the server stores only its hash.
 
 ## Tech stack
 

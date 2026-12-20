@@ -16,6 +16,7 @@ class QueueFull(Exception):
 class SliceError(Exception):
     """Слайсер не смог нарезать файл."""
 
-    def __init__(self, message: str, log_tail: str = "") -> None:
+    def __init__(self, message: str, log_tail: str = "", code: int | None = None) -> None:
         super().__init__(message)
         self.log_tail = log_tail
+        self.code = code  # код завершения слайсера, если он завершился сам

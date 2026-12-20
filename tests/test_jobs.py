@@ -513,12 +513,49 @@ def test_progress_while_slicing(env):
     assert seen[0] is None
 
 
-# --- 0.4.0: несколько заданий одновременно ---
+# --- 0.4.0: несколько заданий одновременно; 0.5.0: по нагрузке, быстрые просмотры, повтор ---
 
-def test_worker_config_single_worker_unchanged(env):
+import threading
+import time
+
+
+def wait_for(cond, seconds=10):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if cond():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def run_store(store):
+    """Запустить потоки агента; вернуть функцию остановки."""
+    stop = threading.Event()
+    threads = store.start(stop)
+
+    def halt():
+        stop.set()
+        store.wake.set()
+        for t in threads:
+            t.join(timeout=10)
+        assert not any(t.is_alive() for t in threads)
+    return halt
+
+
+def blocking_slice(gate, started):
+    def slice_fn(c, req):
+        started.append(req.out_dir.parent.name)
+        assert gate.wait(10)
+        out = req.out_dir / "result.gcode.3mf"
+        fake_3mf.build(out)
+        return SliceOutput(out, "")
+    return slice_fn
+
+
+def test_worker_config_single_lane_unchanged(env):
     from qabatix_slicer.jobs import worker_config
     make, *_ = env
-    store = make()
+    store = make(inspect_lane=False)
     assert worker_config(store.cfg, 0) == store.cfg
 
 
@@ -531,17 +568,16 @@ def test_worker_config_own_display_and_home(env):
     assert second.slicer_command[:3] == ["xvfb-run", "-n", "101"]
     assert first.slicer_command[3:] == second.slicer_command[3:] == ["/opt/orcaslicer/AppRun"]
     assert first.slicer_home != second.slicer_home
-    assert first.slicer_home.parent == second.slicer_home.parent
+    assert first.slicer_home.parent == second.slicer_home.parent == store.cfg.work_dir / "home"
 
 
 def test_two_workers_slice_at_the_same_time(env):
-    import threading
     make, clock, calls, tmp_path = env
     both = threading.Barrier(2, timeout=10)
     seen = {}
 
     def slice_fn(c, req):
-        both.wait()  # оба задания должны резаться одновременно, иначе тест зависнет и упадёт по таймауту
+        both.wait()  # оба задания должны резаться одновременно, иначе тест упадёт по таймауту
         job = req.out_dir.parent.name
         req.progress(10 if job == first else 70)
         seen[job] = (store.get(job)["stage"], store.get(job)["progress"], c.slicer_home)
@@ -554,30 +590,171 @@ def test_two_workers_slice_at_the_same_time(env):
     first = create(store)["job_id"]
     clock.now += 1
     second = create(store)["job_id"]
-    stop = threading.Event()
-    threads = store.start(stop)
-    assert len(threads) == 2
-    for _ in range(200):
-        if all(store.get(j)["status"] == "done" for j in (first, second)):
-            break
-        threading.Event().wait(0.05)
-    stop.set()
-    store.wake.set()
-    for t in threads:
-        t.join(timeout=5)
-    assert store.get(first)["status"] == store.get(second)["status"] == "done"
+    halt = run_store(store)
+    assert wait_for(lambda: all(store.get(j)["status"] == "done" for j in (first, second)))
+    halt()
     assert seen[first][:2] == ("slice", 10) and seen[second][:2] == ("slice", 70)
     assert seen[first][2] != seen[second][2]
 
 
-def test_one_worker_by_default(env):
-    import threading
-    make, *_ = env
-    store = make()
-    stop = threading.Event()
-    threads = store.start(stop)
-    stop.set()
+def test_fixed_workers_limit(env):
+    make, clock, *_ = env
+    gate, started = threading.Event(), []
+    store = make(slice_fn=blocking_slice(gate, started), workers=2, max_queue=10)
+    ids = []
+    for _ in range(3):
+        ids.append(create(store)["job_id"])
+        clock.now += 1
+    halt = run_store(store)
+    assert wait_for(lambda: len(started) == 2)
+    time.sleep(0.3)
+    assert len(started) == 2 and store.get(ids[2])["status"] == "queued" and store.get(ids[2])["ahead"] == 2
+    gate.set()
+    assert wait_for(lambda: all(store.get(j)["status"] == "done" for j in ids))
+    halt()
+
+
+def test_inspect_does_not_wait_for_slicing(env):
+    make, clock, _, tmp = env
+    gate, started = threading.Event(), []
+    store = make(slice_fn=blocking_slice(gate, started), workers=1, max_queue=10)
+    slow = create(store)["job_id"]
+    clock.now += 1
+    body = _project_bytes(tmp)
+    look = store.create(None, io.BytesIO(body), len(body), kind="inspect")["job_id"]
+    halt = run_store(store)
+    assert wait_for(lambda: store.get(look)["status"] == "done")
+    assert store.get(slow)["status"] == "slicing"
+    gate.set()
+    assert wait_for(lambda: store.get(slow)["status"] == "done")
+    halt()
+
+
+def test_inspect_ahead_counts_only_inspects(env):
+    make, clock, _, tmp = env
+    store = make(max_queue=10)
+    create(store)
+    clock.now += 1
+    body = _project_bytes(tmp)
+    look = store.create(None, io.BytesIO(body), len(body), kind="inspect")["job_id"]
+    assert store.get(look)["ahead"] == 0
+
+
+def test_inspect_lane_off_shares_queue(env):
+    make, clock, _, tmp = env
+    gate, started = threading.Event(), []
+    store = make(slice_fn=blocking_slice(gate, started), inspect_lane=False, max_queue=10)
+    slow = create(store)["job_id"]
+    clock.now += 1
+    body = _project_bytes(tmp)
+    look = store.create(None, io.BytesIO(body), len(body), kind="inspect")["job_id"]
+    halt = run_store(store)
+    assert wait_for(lambda: started)
+    time.sleep(0.3)
+    assert store.get(look)["status"] == "queued"
+    gate.set()
+    assert wait_for(lambda: store.get(look)["status"] == "done")
+    halt()
+
+
+class FakeLoad:
+    def __init__(self, cpu=10.0, free_mb=8000):
+        self.cpu, self.free_mb = cpu, free_mb
+
+    def __call__(self):
+        return self.cpu, self.free_mb
+
+
+def test_can_start_rules():
+    from qabatix_slicer.jobs import can_start
+    cfg = Config(api_key_sha256="0" * 64, workers=8, auto_workers=True, cpu_limit_percent=80, min_free_memory_mb=2000)
+    assert can_start(cfg, running=0, cpu=99, free_mb=10)  # одно задание режется всегда
+    assert can_start(cfg, running=3, cpu=50, free_mb=5000)
+    assert not can_start(cfg, running=3, cpu=85, free_mb=5000)
+    assert not can_start(cfg, running=3, cpu=50, free_mb=1500)
+    assert not can_start(cfg, running=8, cpu=1, free_mb=99999)  # потолок workers
+    assert can_start(cfg, running=3, cpu=None, free_mb=None)  # нагрузка неизвестна — как без auto
+    fixed = Config(api_key_sha256="0" * 64, workers=2)
+    assert can_start(fixed, running=1, cpu=99, free_mb=1)
+    assert not can_start(fixed, running=2, cpu=1, free_mb=99999)
+
+
+def test_auto_workers_follow_load(env):
+    make, clock, *_ = env
+    gate, started = threading.Event(), []
+    load = FakeLoad(cpu=95)
+    store = make(slice_fn=blocking_slice(gate, started), workers=4, auto_workers=True, max_queue=10)
+    store.load_fn = load
+    store.ramp_seconds = 0
+    for _ in range(4):
+        create(store)
+        clock.now += 1
+    halt = run_store(store)
+    assert wait_for(lambda: len(started) == 1)
+    time.sleep(0.3)
+    assert len(started) == 1  # процессор занят — второе не начинается
+    load.cpu = 30
     store.wake.set()
-    for t in threads:
-        t.join(timeout=5)
-    assert len(threads) == 1
+    assert wait_for(lambda: len(started) == 4)  # процессор свободен — до потолка workers
+    gate.set()
+    assert wait_for(lambda: store.queue_size() == 0)
+    halt()
+
+
+def killed(c, req):
+    raise SliceError("Слайсер завершился с ошибкой (код -9).", "", code=-9)
+
+
+def test_killed_job_retried_alone(env):
+    make, *_ = env
+    attempts = []
+
+    def slice_fn(c, req):
+        attempts.append(1)
+        if len(attempts) == 1:
+            return killed(c, req)
+        out = req.out_dir / "result.gcode.3mf"
+        fake_3mf.build(out)
+        return SliceOutput(out, "")
+
+    store = make(slice_fn=slice_fn)
+    job = create(store)["job_id"]
+    assert store.run_next()
+    rec = store.get(job)
+    assert rec["status"] == "queued"
+    assert store.records[job]["solo"] is True and store.records[job]["attempts"] == 1
+    assert store.run_next()
+    assert store.get(job)["status"] == "done" and len(attempts) == 2
+
+
+def test_killed_twice_fails_with_memory_hint(env):
+    make, *_ = env
+    store = make(slice_fn=killed)
+    job = create(store)["job_id"]
+    store.run_next()
+    store.run_next()
+    rec = store.get(job)
+    assert rec["status"] == "failed" and "памят" in rec["error"]
+
+
+def test_solo_job_waits_for_others(env):
+    from qabatix_slicer.jobs import can_start_job
+    cfg = Config(api_key_sha256="0" * 64, workers=4)
+    assert can_start_job(cfg, {"solo": True}, running=0, solo_running=False, cpu=None, free_mb=None)
+    assert not can_start_job(cfg, {"solo": True}, running=1, solo_running=False, cpu=None, free_mb=None)
+    assert not can_start_job(cfg, {}, running=1, solo_running=True, cpu=None, free_mb=None)
+    assert can_start_job(cfg, {}, running=1, solo_running=False, cpu=None, free_mb=None)
+
+
+def test_auto_next_job_starts_at_once_when_previous_finished(env):
+    make, clock, calls, _ = env
+    store = make(workers=4, auto_workers=True, max_queue=10)
+    store.load_fn = FakeLoad(cpu=99)
+    store.ramp_seconds = 30  # пауза на разгон не должна держать очередь, если заданий в работе нет
+    ids = []
+    for _ in range(3):
+        ids.append(create(store)["job_id"])
+        clock.now += 1
+    halt = run_store(store)
+    assert wait_for(lambda: all(store.get(j)["status"] == "done" for j in ids), seconds=5)
+    halt()

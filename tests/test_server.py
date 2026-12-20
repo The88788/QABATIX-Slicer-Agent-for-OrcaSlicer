@@ -71,9 +71,10 @@ def test_post_without_key_does_not_accept_file(api):
 def test_info(api):
     client, *_ = api
     data = client.get("/v1/info").json()
-    assert data["agent"] == "0.4.0"
+    assert data["agent"] == "0.5.0"
     assert data["slicer"] == "OrcaSlicer 2.5.3"
     assert data["queue"] == 0
+    assert data["limits"] == {"max_queue": 3, "workers": 1, "auto_workers": False, "inspect_lane": True}
     assert data["profiles"] == {"machines": 2, "processes": 5, "filaments": 3}
 
 

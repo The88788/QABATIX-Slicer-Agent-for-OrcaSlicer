@@ -182,8 +182,11 @@ def serve(cfg, profiles: ProfileLibrary) -> int:
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
     counts = profiles.counts()
-    log.info("Агент нарезки %s слушает %s:%d; %s; принтеров в профилях: %d; одновременных заданий: %d.",
-             __version__, cfg.listen_host, cfg.listen_port, version, counts["machines"], cfg.workers)
+    mode = (f"до {cfg.workers} заданий по нагрузке (процессор < {cfg.cpu_limit_percent}%, "
+            f"свободно ≥ {cfg.min_free_memory_mb} МБ)" if cfg.auto_workers else f"одновременных заданий: {cfg.workers}")
+    log.info("Агент нарезки %s слушает %s:%d; %s; принтеров в профилях: %d; %s; просмотры %s.",
+             __version__, cfg.listen_host, cfg.listen_port, version, counts["machines"], mode,
+             "в своём потоке" if cfg.inspect_lane else "в общей очереди")
     try:
         server.serve_forever()
     finally:

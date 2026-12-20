@@ -24,7 +24,7 @@ def test_minimal_config_gets_defaults(tmp_path):
     assert cfg.work_dir == Path("/var/lib/qabatix-slicer/work")
     assert cfg.slice_timeout_seconds == 900
     assert cfg.max_input_mb == 200
-    assert cfg.max_queue == 20
+    assert cfg.max_queue == 200
     assert cfg.result_ttl_hours == 24
 
 
@@ -86,3 +86,24 @@ def test_workers_default_and_value(tmp_path):
 def test_workers_must_be_positive(tmp_path):
     with pytest.raises(ConfigError, match="workers"):
         load_config(write(tmp_path, f'api_key_sha256 = "{HASH}"\nworkers = 0\n'))
+
+
+def test_load_settings_defaults(tmp_path):
+    cfg = load_config(write(tmp_path, f'api_key_sha256 = "{HASH}"\n'))
+    assert cfg.max_queue == 200
+    assert cfg.auto_workers is False and cfg.inspect_lane is True
+    assert cfg.cpu_limit_percent == 80 and cfg.min_free_memory_mb == 2048
+
+
+def test_load_settings_values(tmp_path):
+    text = f'api_key_sha256 = "{HASH}"\nauto_workers = true\ninspect_lane = false\ncpu_limit_percent = 90\nmin_free_memory_mb = 3000\n'
+    cfg = load_config(write(tmp_path, text))
+    assert cfg.auto_workers is True and cfg.inspect_lane is False
+    assert cfg.cpu_limit_percent == 90 and cfg.min_free_memory_mb == 3000
+
+
+@pytest.mark.parametrize("line,name", [("auto_workers = 1", "auto_workers"), ("cpu_limit_percent = 101", "cpu_limit_percent"),
+                                       ("cpu_limit_percent = 0", "cpu_limit_percent")])
+def test_load_settings_invalid(tmp_path, line, name):
+    with pytest.raises(ConfigError, match=name):
+        load_config(write(tmp_path, f'api_key_sha256 = "{HASH}"\n{line}\n'))

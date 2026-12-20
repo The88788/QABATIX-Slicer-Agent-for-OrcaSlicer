@@ -14,7 +14,6 @@ import logging
 import os
 import re
 import shutil
-import tempfile
 import threading
 import time
 import uuid
@@ -27,6 +26,7 @@ from .analysis import AnalysisError, analyze
 from .config import Config
 from .errors import JobError, QueueFull, SliceError, TooLarge
 from .formats import HEAD_BYTES, detect
+from .load import SystemLoad
 from .model3mf import clean_project_settings, describe, drop_project_settings, keep_build_items, select
 from .png import PngError, object_centers
 from .profiles import ProfileLibrary
@@ -36,6 +36,7 @@ log = logging.getLogger("qabatix_slicer")
 
 _ID = re.compile(r"^[0-9a-f]{32}$")
 _ACTIVE = ("queued", "slicing")
+_KILLED = (-9, 137)  # слайсер убит сигналом KILL: обычно нехватка памяти
 _CHUNK = 1024 * 1024
 
 
@@ -66,10 +67,12 @@ class JobStore:
         self.root = cfg.work_dir / "jobs"
         self.root.mkdir(parents=True, exist_ok=True)
         self.lock = threading.Lock()
-        self.wake = threading.Event()
+        self.wake = Wake()
         self.records: dict[str, dict] = {}
         self.stages: dict[str, str] = {}  # этап заданий в работе: slice, analyze, inspect
         self.progress: dict[str, int] = {}  # процент нарезки; нет записи — слайсер его ещё не сообщал
+        self.load_fn: Callable[[], tuple[float | None, int | None]] = SystemLoad()
+        self.ramp_seconds = 4.0  # auto_workers: пауза после начала задания, пока оно не загрузит процессор
         self.by_key: dict[str, str] = {}
         self._load()
 
@@ -198,9 +201,10 @@ class JobStore:
             if rec is None:
                 return None
             out = self.public(rec)
-            if rec["status"] == "queued":  # сколько заданий впереди, с тем, что режется сейчас
-                out["ahead"] = sum(1 for r in self.records.values() if r["status"] == "slicing"
-                                   or (r["status"] == "queued" and r["created_at"] < rec["created_at"]))
+            if rec["status"] == "queued":  # сколько заданий впереди в той же очереди, с теми, что режутся сейчас
+                lane = self._lane(rec)
+                out["ahead"] = sum(1 for r in self.records.values() if self._lane(r) == lane and (
+                    r["status"] == "slicing" or (r["status"] == "queued" and r["created_at"] < rec["created_at"])))
             elif rec["status"] == "slicing":
                 stage = self.stages.get(job_id, "slice")
                 out["stage"] = stage
@@ -267,25 +271,41 @@ class JobStore:
 
     # --- выполнение ---
 
-    def run_next(self, cfg: Config | None = None) -> bool:
+    def _lane(self, rec: dict) -> str:
+        """Очередь задания: просмотры идут своей очередью, если включён inspect_lane."""
+        return "inspect" if self.cfg.inspect_lane and rec.get("kind") == "inspect" else "slice"
+
+    def _claim(self, lane: str | None = None, check: Callable[[dict], bool] | None = None) -> dict | None:
+        """Отметить самое старое задание очереди как «режется» (вызывать под self.lock)."""
+        queued = sorted((r for r in self.records.values() if r["status"] == "queued"
+                         and (lane is None or self._lane(r) == lane)), key=lambda r: r["created_at"])
+        if not queued or (check is not None and not check(queued[0])):
+            return None
+        rec = queued[0]
+        rec["status"] = "slicing"
+        rec["started_at"] = self.clock()
+        self.stages[rec["job_id"]] = "inspect" if rec.get("kind") == "inspect" else "slice"
+        self.progress.pop(rec["job_id"], None)
+        self._save(rec)
+        return rec
+
+    def run_next(self, cfg: Config | None = None, lane: str | None = None) -> bool:
         """Взять из очереди самое старое задание и выполнить его. cfg — настройки потока (worker_config)."""
         with self.lock:
-            queued = sorted((r for r in self.records.values() if r["status"] == "queued"), key=lambda r: r["created_at"])
-            if not queued:
-                return False
-            rec = queued[0]
-            rec["status"] = "slicing"
-            rec["started_at"] = self.clock()
-            self.stages[rec["job_id"]] = "inspect" if rec.get("kind") == "inspect" else "slice"
-            self.progress.pop(rec["job_id"], None)
-            self._save(rec)
+            rec = self._claim(lane)
+        if rec is None:
+            return False
+        self._execute(rec, cfg)
+        return True
+
+    def _execute(self, rec: dict, cfg: Config | None) -> None:
         try:
             self._run(rec, cfg or self.cfg)
         finally:
             with self.lock:
                 self.stages.pop(rec["job_id"], None)
                 self.progress.pop(rec["job_id"], None)
-        return True
+            self.wake.set()  # место освободилось
 
     def _set_stage(self, job_id: str, stage: str) -> None:
         with self.lock:
@@ -430,8 +450,21 @@ class JobStore:
             update = {"status": "done", "result": result, "log_tail": out.log_tail}
             log.info("Задание %s: готово.", job_id)
         except SliceError as e:
-            update = {"status": "failed", "error": str(e), "log_tail": e.log_tail}
-            log.warning("Задание %s: %s", job_id, e)
+            if e.code in _KILLED and not rec.get("solo"):
+                # слайсер убит (обычно нехватка памяти, когда режется несколько заданий): повторить одному
+                with self.lock:
+                    if job_id in self.records:
+                        rec.update(status="queued", solo=True, attempts=rec.get("attempts", 0) + 1)
+                        rec.pop("started_at", None)
+                        self._save(rec)
+                log.warning("Задание %s: слайсер остановлен (код %s), повтор без других заданий.", job_id, e.code)
+                self.wake.set()
+                return
+            error = str(e)
+            if e.code in _KILLED:
+                error += " Слайсер остановлен системой, скорее всего не хватило памяти: увеличьте SLICER_MEM_LIMIT."
+            update = {"status": "failed", "error": error, "log_tail": e.log_tail}
+            log.warning("Задание %s: %s", job_id, error)
         except Exception:  # noqa: BLE001 — задание не должно остаться «режется» навсегда
             log.exception("Задание %s: внутренняя ошибка агента.", job_id)
             update = {"status": "failed", "error": "Внутренняя ошибка агента нарезки. Подробности — в журнале агента."}
@@ -442,35 +475,124 @@ class JobStore:
             rec["finished_at"] = self.clock()
             self._save(rec)
 
-    def run_forever(self, stop: threading.Event, cfg: Config | None = None, cleanup: bool = True) -> None:
+    def run_forever(self, stop: threading.Event, cfg: Config | None = None, cleanup: bool = True,
+                    lane: str | None = None) -> None:
+        """Один поток: берёт задания по одному (поток просмотров и одиночный режим)."""
         last_cleanup = 0.0
+        signal = self.wake.listener()
         while not stop.is_set():
             if cleanup and self.clock() - last_cleanup > 600:
                 self.cleanup()
                 last_cleanup = self.clock()
-            if not self.run_next(cfg):
-                self.wake.wait(timeout=5)
-                self.wake.clear()
+            if not self.run_next(cfg, lane):
+                signal.wait(timeout=5)
+                signal.clear()
+
+    def dispatch(self, stop: threading.Event) -> None:
+        """Очередь нарезки: начинает задания, пока есть место (workers) и, при auto_workers, свободные ресурсы."""
+        lanes = self.cfg.workers + (1 if self.cfg.inspect_lane else 0)
+        free = list(range(self.cfg.workers))
+        running: dict[int, tuple[threading.Thread, dict]] = {}
+        last_cleanup = 0.0
+        ramp_until = 0.0
+        signal = self.wake.listener()
+        while True:
+            for slot, (thread, _) in list(running.items()):
+                if not thread.is_alive():
+                    del running[slot]
+                    free.append(slot)
+            if stop.is_set():
+                break
+            if self.clock() - last_cleanup > 600:
+                self.cleanup()
+                last_cleanup = self.clock()
+            started = None
+            cpu, free_mb = self.load_fn() if self.cfg.auto_workers else (None, None)  # замер на каждом круге: окно ~2 с
+            if free and (not running or time.monotonic() >= ramp_until):
+                solo = any(r.get("solo") for _, r in running.values())
+                with self.lock:
+                    started = self._claim("slice", lambda r: can_start_job(
+                        self.cfg, r, running=len(running), solo_running=solo, cpu=cpu, free_mb=free_mb))
+            if started is not None:
+                free.sort()
+                slot = free.pop(0)
+                cfg = worker_config(self.cfg, slot) if lanes > 1 else self.cfg
+                thread = threading.Thread(target=self._execute, args=(started, cfg), name=f"slicer-{slot + 1}", daemon=True)
+                running[slot] = (thread, started)
+                thread.start()
+                if self.cfg.auto_workers:
+                    ramp_until = time.monotonic() + self.ramp_seconds  # дать новому заданию загрузить процессор
+                continue
+            signal.wait(timeout=min(2.0, max(0.05, ramp_until - time.monotonic())) if running else 5)
+            signal.clear()
+        for thread, _ in running.values():
+            thread.join()
 
     def start(self, stop: threading.Event) -> list[threading.Thread]:
-        """Запустить потоки нарезки (workers): каждый берёт следующее задание из общей очереди."""
-        threads = []
-        for i in range(self.cfg.workers):
-            t = threading.Thread(target=self.run_forever, args=(stop, worker_config(self.cfg, i), i == 0),
-                                 name=f"slicer-{i + 1}", daemon=True)
+        """Запустить очередь нарезки и, если включён inspect_lane, отдельный поток просмотров."""
+        shutil.rmtree(self.cfg.work_dir / "home", ignore_errors=True)
+        threads = [threading.Thread(target=self.dispatch, args=(stop,), name="slicer-queue", daemon=True)]
+        if self.cfg.inspect_lane:
+            cfg = worker_config(self.cfg, self.cfg.workers)
+            threads.append(threading.Thread(target=self.run_forever, args=(stop, cfg, False, "inspect"),
+                                            name="slicer-inspect", daemon=True))
+        for t in threads:
             t.start()
-            threads.append(t)
         return threads
 
 
+class Wake:
+    """Сигнал «есть работа»: будит все потоки агента (у каждого свой Event, чтобы один не съел сигнал другого)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._events: list[threading.Event] = []
+
+    def listener(self) -> threading.Event:
+        event = threading.Event()
+        with self._lock:
+            self._events.append(event)
+        return event
+
+    def set(self) -> None:
+        with self._lock:
+            events = list(self._events)
+        for event in events:
+            event.set()
+
+
+def can_start(cfg: Config, running: int, cpu: float | None, free_mb: int | None) -> bool:
+    """Можно ли начать ещё одно задание нарезки. Одно задание режется всегда; дальше — до потолка workers,
+    а при auto_workers — только пока процессор занят меньше cpu_limit_percent и хватает памяти."""
+    if running == 0:
+        return True
+    if running >= cfg.workers:
+        return False
+    if not cfg.auto_workers:
+        return True
+    if cpu is not None and cpu >= cfg.cpu_limit_percent:
+        return False
+    if free_mb is not None and free_mb < cfg.min_free_memory_mb:
+        return False
+    return True
+
+
+def can_start_job(cfg: Config, rec: dict, running: int, solo_running: bool, cpu: float | None,
+                  free_mb: int | None) -> bool:
+    """can_start с учётом повтора: задание, которому не хватило памяти, режется одно."""
+    if solo_running or (rec.get("solo") and running > 0):
+        return False
+    return can_start(cfg, running, cpu, free_mb)
+
+
 def worker_config(cfg: Config, index: int) -> Config:
-    """Настройки потока нарезки. Один поток — как есть. При нескольких у каждого свой виртуальный экран
-    (xvfb-run -n вместо -a: одновременный запуск с -a может выбрать один экран) и своя домашняя папка."""
-    if cfg.workers <= 1:
+    """Настройки потока. Если слайсер может работать в нескольких экземплярах (workers > 1 или поток просмотров),
+    у каждого потока свой виртуальный экран (xvfb-run -n вместо -a: одновременный запуск с -a может выбрать
+    один экран) и своя домашняя папка в рабочем каталоге."""
+    if cfg.workers + (1 if cfg.inspect_lane else 0) <= 1:
         return cfg
     command = list(cfg.slicer_command)
     if command and Path(command[0]).name == "xvfb-run" and "-a" in command:
         at = command.index("-a")
         command[at:at + 1] = ["-n", str(100 + index)]
-    home = Path(os.environ.get("HOME") or tempfile.gettempdir()) / "workers" / str(index + 1)
-    return replace(cfg, slicer_command=command, slicer_home=home)
+    return replace(cfg, slicer_command=command, slicer_home=cfg.work_dir / "home" / str(index + 1))

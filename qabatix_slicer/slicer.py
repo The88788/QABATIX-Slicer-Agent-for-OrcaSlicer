@@ -188,7 +188,7 @@ def run_slicer(cfg: Config, req: SliceRequest) -> SliceOutput:
         code, text, _ = _execute(cfg, build_args(cfg, req, pipe), req.out_dir, hide, "Нарезка")
     tail = log_tail(text, hide)
     if code != 0:
-        raise SliceError(f"Слайсер завершился с ошибкой (код {code}).", tail)
+        raise SliceError(f"Слайсер завершился с ошибкой (код {code}).", tail, code=code)
     result = req.out_dir / RESULT_NAME
     if not result.is_file():
         found = sorted(req.out_dir.glob("*.3mf"))

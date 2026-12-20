@@ -96,7 +96,10 @@ def make_server(cfg: Config, store: JobStore, profiles: ProfileLibrary, slicer_v
                     raise _Reject(401, "Неверный ключ агента нарезки.", {"WWW-Authenticate": "Bearer"})
                 if path == "/v1/info" and method == "GET":
                     return self._send_json(200, {"agent": __version__, "slicer": slicer_version,
-                                                 "queue": store.queue_size(), "profiles": profiles.counts()})
+                                                 "queue": store.queue_size(), "profiles": profiles.counts(),
+                                                 "limits": {"max_queue": cfg.max_queue, "workers": cfg.workers,
+                                                            "auto_workers": cfg.auto_workers,
+                                                            "inspect_lane": cfg.inspect_lane}})
                 if path == "/v1/profiles" and method == "GET":
                     machine = (query.get("machine") or [""])[0]
                     if not machine:
