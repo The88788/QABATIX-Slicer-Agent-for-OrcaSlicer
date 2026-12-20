@@ -53,7 +53,7 @@ Jobs are sliced one at a time by default, or several at once on many-core machin
 | Disk | 20 GB free | SSD |
 | OS | x86-64 Linux with Docker | Debian 13 or Ubuntu 24.04, no desktop environment |
 
-ARM (Raspberry Pi etc.) is not supported. Tested on a Core i7-2600K (no AVX2), so older CPUs work too.
+ARM (Raspberry Pi etc.) is not supported. Tested on a Core i7-2600K (no AVX2) and a Core i7-3770, so older CPUs work too.
 
 A cheap VPS is usually too weak for slicing. Our setup is a used desktop PC that does the slicing, plus the cheapest VPS that provides the domain and HTTPS and forwards requests to the PC over a WireGuard tunnel. With this setup you need no public IP address and no port forwarding on your router.
 
