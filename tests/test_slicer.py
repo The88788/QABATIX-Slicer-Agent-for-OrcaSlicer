@@ -193,3 +193,45 @@ def test_slicer_env_home(tmp_path):
     env = slicer_env(replace(cfg, slicer_home=tmp_path / "w1"))
     assert env["HOME"] == str(tmp_path / "w1")
     assert (tmp_path / "w1").is_dir()
+
+
+# --- 0.5.1: причина ошибки отдельными полями ---
+
+def failure_of(tmp_path, content: str, **kw) -> dict:
+    with pytest.raises(SliceError) as e:
+        run_slicer(cfg(tmp_path, **kw), request(tmp_path, content.encode("utf-8")))
+    return e.value.failure
+
+
+def test_failure_from_result_json(tmp_path):
+    report = '{"plate_index": 1, "return_code": -51, "error_string": "Some objects are outside"}'
+    assert failure_of(tmp_path, "EXIT 205\n" + report) == {
+        "exit_code": 205, "slicer_code": -51, "signal": None, "reason": "Some objects are outside", "plate": 1}
+
+
+def test_failure_plate_zero_means_unknown(tmp_path):
+    report = '{"plate_index": 0, "return_code": -51, "error_string": "x"}'
+    assert failure_of(tmp_path, "EXIT 205\n" + report)["plate"] is None
+
+
+@pytest.mark.parametrize("report", ["", "{broken", "[1, 2]", "null", '{"return_code": "x", "plate_index": true, "error_string": 5}'])
+def test_failure_without_usable_result_json(tmp_path, report):
+    assert failure_of(tmp_path, "EXIT 205\n" + report) == {
+        "exit_code": 205, "slicer_code": -51, "signal": None, "reason": "", "plate": None}
+
+
+@pytest.mark.parametrize("code, slicer_code, sig", [
+    (205, -51, None), (154, -102, None), (255, -1, None), (139, None, 11), (137, None, 9),
+    (-11, None, 11), (-9, None, 9), (1, None, None), (128, None, None)])
+def test_failure_codes(tmp_path, code, slicer_code, sig):
+    from qabatix_slicer.slicer import read_failure
+    got = read_failure(tmp_path, code)
+    assert (got["exit_code"], got["slicer_code"], got["signal"]) == (code, slicer_code, sig)
+
+
+def test_failure_reason_hides_paths_and_is_short(tmp_path):
+    text = "bad {input} /home/user/.config/x " + "я" * 1000
+    reason = failure_of(tmp_path, 'EXIT 205\n{"return_code": -51, "error_string": "%s"}' % text, work_dir=tmp_path.parent)["reason"]
+    assert reason.startswith(f"bad <задание>{os.sep}input.3mf ~/.config/x")
+    assert tmp_path.as_posix() not in reason and str(tmp_path) not in reason and "/home/user" not in reason
+    assert len(reason) == 500

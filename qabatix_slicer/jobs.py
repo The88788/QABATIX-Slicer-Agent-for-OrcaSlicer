@@ -27,7 +27,7 @@ from .config import Config
 from .errors import JobError, QueueFull, SliceError, TooLarge
 from .formats import HEAD_BYTES, detect
 from .load import SystemLoad
-from .model3mf import clean_project_settings, describe, drop_project_settings, keep_build_items, select
+from .model3mf import clean_project_settings, color_count, describe, drop_project_settings, keep_build_items, select
 from .png import PngError, object_centers
 from .profiles import ProfileLibrary
 from .slicer import SliceOutput, SliceRequest, run_inspect, run_slicer
@@ -107,7 +107,7 @@ class JobStore:
     @staticmethod
     def public(rec: dict) -> dict:
         out = {k: rec[k] for k in ("job_id", "kind", "status", "format", "created_at", "started_at", "finished_at") if k in rec}
-        for k in ("error", "log_tail", "result"):
+        for k in ("error", "log_tail", "failure", "result"):
             if rec.get(k) is not None:
                 out[k] = rec[k]
         return out
@@ -144,6 +144,8 @@ class JobStore:
             os.replace(folder / "input.bin", source)
             if fmt == "3mf":
                 clean_project_settings(source)
+                if kind == "slice":
+                    self._check_filaments(source, len(params.filaments))
             rec = {"job_id": job_id, "key": key, "kind": kind, "status": "queued", "created_at": self.clock(),
                    "params": asdict(params) if params else {}, "size": length, "format": fmt}
             if kind == "slice" and params.objects:
@@ -162,6 +164,17 @@ class JobStore:
         log.info("Задание %s принято (%d КБ, %s).", job_id, length // 1024, params.machine if params else "просмотр")
         self.wake.set()
         return self.public(rec)
+
+    @staticmethod
+    def _check_filaments(source: Path, given: int) -> None:
+        """Лишние профили пластика роняют OrcaSlicer (Segmentation fault). Недостающие он дополняет сам."""
+        colors = color_count(source)
+        if colors is None or given <= colors:
+            return
+        word = "цветов"
+        if colors % 100 not in (11, 12, 13, 14):
+            word = {1: "цвет", 2: "цвета", 3: "цвета", 4: "цвета"}.get(colors % 10, word)
+        raise JobError(f"В файле {colors} {word}, а профилей пластика {given}.")
 
     @staticmethod
     def _select(source: Path, fmt: str, params: JobParams) -> dict:
@@ -464,6 +477,8 @@ class JobStore:
             if e.code in _KILLED:
                 error += " Слайсер остановлен системой, скорее всего не хватило памяти: увеличьте SLICER_MEM_LIMIT."
             update = {"status": "failed", "error": error, "log_tail": e.log_tail}
+            if e.failure is not None:
+                update["failure"] = e.failure
             log.warning("Задание %s: %s", job_id, error)
         except Exception:  # noqa: BLE001 — задание не должно остаться «режется» навсегда
             log.exception("Задание %s: внутренняя ошибка агента.", job_id)

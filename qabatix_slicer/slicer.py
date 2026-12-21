@@ -22,6 +22,7 @@ from .errors import SliceError
 
 RESULT_NAME = "result.gcode.3mf"
 LOG_TAIL_BYTES = 4096
+REASON_CHARS = 500
 
 
 @dataclass(frozen=True)
@@ -66,13 +67,50 @@ def build_args(cfg: Config, req: SliceRequest, pipe: Path | None = None) -> list
 _HOME_RE = re.compile(r"(?:/home/[^/\s]+|/root)(?=/|\s|$)")
 
 
-def log_tail(text: str, replace: dict[str, str] | None = None) -> str:
+def hide_paths(text: str, replace: dict[str, str] | None = None) -> str:
     for old, new in (replace or {}).items():
         if old:
             text = text.replace(old, new)
-    text = _HOME_RE.sub("~", text)
-    data = text.encode("utf-8")[-LOG_TAIL_BYTES:]
+    return _HOME_RE.sub("~", text)
+
+
+def log_tail(text: str, replace: dict[str, str] | None = None) -> str:
+    data = hide_paths(text, replace).encode("utf-8")[-LOG_TAIL_BYTES:]
     return data.decode("utf-8", errors="ignore")
+
+
+def _whole(value) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def read_failure(out_dir: Path, code: int, hide: dict[str, str] | None = None) -> dict:
+    """Причина ошибки отдельными полями: код завершения и result.json, который OrcaSlicer пишет на Linux.
+
+    После аварийного закрытия файла нет, он может быть и повреждён: тогда остаётся только код завершения.
+    """
+    try:
+        data = json.loads((out_dir / "result.json").read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError, RecursionError):
+        data = None
+    if not isinstance(data, dict):
+        data = {}
+    slicer_code = _whole(data.get("return_code"))
+    sig = None
+    if code < 0:
+        sig = -code
+    elif 128 < code < 154 and slicer_code is None:
+        sig = code - 128  # xvfb-run передаёт гибель слайсера от сигнала N как 128+N
+    if slicer_code is None and 154 <= code <= 255:
+        slicer_code = code - 256  # свои отрицательные коды OrcaSlicer видны как 256-N
+    reason = data.get("error_string")
+    plate = _whole(data.get("plate_index"))
+    return {
+        "exit_code": code,
+        "slicer_code": slicer_code,
+        "signal": sig,
+        "reason": hide_paths(reason, hide).strip()[:REASON_CHARS] if isinstance(reason, str) else "",
+        "plate": plate if plate and plate > 0 else None,  # 0 — слайсер не указал стол
+    }
 
 
 def _kill(proc: subprocess.Popen) -> None:
@@ -188,7 +226,8 @@ def run_slicer(cfg: Config, req: SliceRequest) -> SliceOutput:
         code, text, _ = _execute(cfg, build_args(cfg, req, pipe), req.out_dir, hide, "Нарезка")
     tail = log_tail(text, hide)
     if code != 0:
-        raise SliceError(f"Слайсер завершился с ошибкой (код {code}).", tail, code=code)
+        raise SliceError(f"Слайсер завершился с ошибкой (код {code}).", tail, code=code,
+                         failure=read_failure(req.out_dir, code, hide))
     result = req.out_dir / RESULT_NAME
     if not result.is_file():
         found = sorted(req.out_dir.glob("*.3mf"))

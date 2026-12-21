@@ -758,3 +758,66 @@ def test_auto_next_job_starts_at_once_when_previous_finished(env):
     halt = run_store(store)
     assert wait_for(lambda: all(store.get(j)["status"] == "done" for j in ids), seconds=5)
     halt()
+
+
+# --- 0.5.1: причина ошибки отдельными полями, лишние профили пластика ---
+
+def test_failure_is_public_and_survives_restart(env):
+    make, *_ = env
+    failure = {"exit_code": 205, "slicer_code": -51, "signal": None, "reason": "outside", "plate": 1}
+
+    def broken(c, req):
+        raise SliceError("Слайсер завершился с ошибкой (код 205).", "хвост", code=205, failure=failure)
+
+    store = make(slice_fn=broken)
+    job = create(store)["job_id"]
+    store.run_next()
+    rec = store.get(job)
+    assert rec["failure"] == failure
+    assert (rec["error"], rec["log_tail"]) == ("Слайсер завершился с ошибкой (код 205).", "хвост")
+    assert make().get(job)["failure"] == failure
+
+
+def test_no_failure_field_without_slicer_exit(env):
+    make, *_ = env
+
+    def broken(c, req):
+        raise SliceError("Нарезка не уложилась в 15 мин и остановлена.")
+
+    store = make(slice_fn=broken)
+    job = create(store)["job_id"]
+    store.run_next()
+    assert "failure" not in store.get(job)
+
+
+def _colored(tmp_path, colors):
+    src = fake_input.project(tmp_path / "colors.3mf")
+    with zipfile.ZipFile(src, "a") as z:
+        z.writestr("Metadata/project_settings.config", json.dumps({"filament_colour": colors}))
+    return src.read_bytes()
+
+
+@pytest.mark.parametrize("count", [3, 5])
+def test_profiles_up_to_color_count_accepted(env, count):
+    make, _, _, tmp_path = env
+    params = replace(PARAMS, filaments=PARAMS.filaments * count)
+    assert create(make(), body=_colored(tmp_path, ["#FFFFFF"] * 5), params=params)["status"] == "queued"
+
+
+@pytest.mark.parametrize("colors, count, text", [
+    (5, 7, "В файле 5 цветов, а профилей пластика 7."), (1, 2, "В файле 1 цвет, а профилей пластика 2."),
+    (3, 4, "В файле 3 цвета, а профилей пластика 4.")])
+def test_extra_profiles_rejected(env, colors, count, text):
+    make, _, _, tmp_path = env
+    store = make()
+    with pytest.raises(JobError) as e:
+        create(store, body=_colored(tmp_path, ["#FFFFFF"] * colors), params=replace(PARAMS, filaments=PARAMS.filaments * count))
+    assert str(e.value) == text
+    assert store.list_ids() == [] and list(store.root.iterdir()) == []
+
+
+@pytest.mark.parametrize("colors", [None, [], "#FFFFFF"])
+def test_unknown_color_count_is_not_checked(env, colors):
+    make, _, _, tmp_path = env
+    params = replace(PARAMS, filaments=PARAMS.filaments * 7)
+    assert create(make(), body=_colored(tmp_path, colors), params=params)["status"] == "queued"

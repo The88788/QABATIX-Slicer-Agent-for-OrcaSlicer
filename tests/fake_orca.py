@@ -1,5 +1,5 @@
 """Фальшивый OrcaSlicer CLI для тестов. Поведение задаётся содержимым входного файла:
-FAIL — ошибка и код 1; HANG — зависает; NOOUT — код 0 без файла; иначе — нарезанный 3MF (2 стола)."""
+FAIL — ошибка и код 1; «EXIT N», дальше текст result.json (или ничего) — код N; HANG — зависает; NOOUT — код 0 без файла; иначе — нарезанный 3MF (2 стола)."""
 
 import json
 import sys
@@ -79,6 +79,12 @@ def main(argv):
     if data.startswith(b"FAIL"):
         print("error: Nothing to be sliced, objects outside the plate", file=sys.stderr)
         return 1
+    if data.startswith(b"EXIT "):
+        head, _, report = data.decode("utf-8").partition("\n")
+        if report:
+            text = report.replace("{input}", json.dumps(rest[-1], ensure_ascii=False)[1:-1])
+            (Path(args["--outputdir"]) / "result.json").write_text(text, encoding="utf-8")
+        return int(head.split()[1])
     if data.startswith(b"HANG"):
         time.sleep(60)
         return 0

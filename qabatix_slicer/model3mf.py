@@ -171,6 +171,19 @@ def clean_project_settings(path: Path) -> bool:
         return False  # повреждённый файл: об ошибке сообщит разбор или слайсер
 
 
+def color_count(path: Path) -> int | None:
+    """Число цветов проектного 3MF (filament_colour); None — в файле его нет или он не читается."""
+    try:
+        with zipfile.ZipFile(path) as z:
+            if PROJECT not in z.namelist() or z.getinfo(PROJECT).file_size > _MAX_XML:
+                return None
+            settings = json.loads(z.read(PROJECT).decode("utf-8-sig"))
+    except (zipfile.BadZipFile, OSError, ValueError, RuntimeError, NotImplementedError):
+        return None
+    colors = settings.get("filament_colour") if isinstance(settings, dict) else None
+    return len(colors) if isinstance(colors, list) and colors else None
+
+
 def drop_project_settings(path: Path) -> None:
     """Убирает из 3MF настройки печати целиком — для копии, по которой узнаются только размеры.
 
